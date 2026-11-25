@@ -2,6 +2,9 @@
 
 The full list (~4k questions, ~1 MB) is fetched once and stored in
 `<workspace>/.question-index.json`; it's refreshed in the background when older than a day.
+
+Your own progress on leetcode.com (solved / attempted) is cached in `<workspace>/.progress.json`
+so the ✓ marks show up instantly; it's re-fetched every time the app starts.
 """
 
 from __future__ import annotations
@@ -78,6 +81,58 @@ def refresh() -> list[QuestionInfo]:
     return [QuestionInfo.from_api(q) for q in raw]
 
 
+# --------------------------------------------------------------------------- your progress
+
+SOLVED, ATTEMPTED = "ac", "notac"
+
+
+def _progress_path():
+    return workspace_root() / ".progress.json"
+
+
+def load_progress() -> tuple[str | None, dict[str, str]]:
+    """(username, {slug: "ac" | "notac"}) from the last fetch, or (None, {})."""
+    try:
+        data = json.loads(_progress_path().read_text())
+        return data["username"], dict(data["status"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, {}
+
+
+def _save_progress(username: str, status: dict[str, str]) -> None:
+    path = _progress_path()
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"fetched": time.time(), "username": username, "status": status}))
+    tmp.replace(path)
+
+
+def refresh_progress() -> tuple[str, dict[str, str]]:
+    """Fetch your progress from leetcode.com and cache it. Raises LeetCodeError / NotSignedInError."""
+    username = leetcode_api.username()
+    status = leetcode_api.fetch_progress()
+    _save_progress(username, status)
+    return username, status
+
+
+def forget_progress() -> None:
+    _progress_path().unlink(missing_ok=True)
+
+
+def record_submission(slug: str, accepted: bool) -> None:
+    """Update the cached progress after a submission, without a round trip."""
+    username, status = load_progress()
+    if username is None:
+        return
+    if accepted:
+        status[slug] = SOLVED
+    else:
+        status.setdefault(slug, ATTEMPTED)
+    _save_progress(username, status)
+
+
+# --------------------------------------------------------------------------- filtering
+
+
 def all_tags(questions: list[QuestionInfo]) -> list[str]:
     return sorted({t for q in questions for t in q.tags})
 
@@ -89,12 +144,16 @@ def search(
     tags: tuple[str, ...] = (),
     text: str = "",
     include_paid: bool = False,
+    exclude: set[str] = frozenset(),
 ) -> list[QuestionInfo]:
-    """Questions matching every given filter. `tags` must *all* be present on a question."""
+    """Questions matching every given filter. `tags` must *all* be present on a question.
+    Slugs in `exclude` (e.g. already solved) are left out."""
     text = text.strip().lower()
     out = []
     for q in questions:
         if q.paid_only and not include_paid:
+            continue
+        if q.slug in exclude:
             continue
         if difficulty and q.difficulty != difficulty:
             continue

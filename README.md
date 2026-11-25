@@ -18,11 +18,30 @@ You can also edit `solution.py` in another editor; the app reloads it.
 
 The start screen lists every LeetCode problem. You can filter it by difficulty, by one or two
 topics (a problem has to match both), and by title or number. Premium problems are hidden
-unless you tick *Premium*. Press Enter on a row to open it, or press **r** / 🎲 Random to open a
-random match you haven't started yet. ✓ marks problems you already have locally.
+unless you tick *Premium*, and *Hide solved* hides what you've solved on LeetCode. Press Enter on a
+row to open it, or press **r** / 🎲 Random to open a random match you haven't solved or started yet.
+
+The first column shows **✓** solved on LeetCode, **~** attempted on LeetCode, **•** started locally.
 
 The full list is downloaded once and cached in `<workspace>/.question-index.json`, so filtering
 works instantly and offline. It refreshes in the background when the cache is more than a day old.
+
+## Your LeetCode account
+
+The app uses the login of a browser where you're logged in to leetcode.com. Chromium, Chrome,
+Brave, Vivaldi, Edge, Opera, Firefox, LibreWolf and Zen are supported. There's nothing to
+configure, and the browser doesn't need to be running: the cookies are read from its profile on disk.
+(Chromium-based browsers encrypt them with a key from your desktop keyring, which has to be
+unlocked. It normally is once you're logged in to your desktop.)
+
+With a login, the start screen shows who you're logged in as and which problems you've solved,
+and **F11** submits `solution.py` to LeetCode's judge. The verdict (runtime and memory percentiles, or the
+failing input with your output and the expected one) appears in the *Results* tab, and a failing
+case is added to your test cases so you can debug it with F6.
+
+The session expires after a few weeks, or right away if you log out in the browser. Log in again
+at leetcode.com, then press **Ctrl+R** on the start screen. Your progress is cached in
+`<workspace>/.progress.json`.
 
 ## Keys (all also available as buttons)
 
@@ -36,8 +55,10 @@ works instantly and offline. It refreshes in the background when the cache is mo
 | F7 / F8 / F10 | Step into / over / out |
 | F9 or click the gutter | Toggle breakpoint |
 | F12 | Stop |
+| F11 | Submit to LeetCode |
 | Ctrl+B | Copy the solution to the clipboard |
 | Ctrl+O | Back to the problem list |
+| Ctrl+R | Start screen: re-read the browser login and refresh your progress |
 | Ctrl+Q | Quit |
 
 With no breakpoints, the debugger pauses at the first line of your code.
@@ -45,7 +66,7 @@ With no breakpoints, the debugger pauses at the first line of your code.
 ## Test cases
 
 LeetCode's public API only exposes the **example** test cases; the hidden ones are
-only run when you submit on leetcode.com. The examples (with expected outputs from
+only run when you submit (F11). The examples (with expected outputs from
 the statement) go into `testcases.txt`, and you can add your own in the *Testcases* tab:
 
 ```

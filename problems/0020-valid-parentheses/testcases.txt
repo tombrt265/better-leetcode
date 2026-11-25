@@ -1,0 +1,24 @@
+# Test cases - one line per parameter (JSON), just like LeetCode's "Testcase" box.
+# Optional: a line starting with "=>" gives the expected output.
+# Separate test cases with a blank line. Lines starting with # are ignored.
+
+"()"
+=> true
+
+"()[]{}"
+=> true
+
+"(]"
+=> false
+
+"([])"
+=> true
+
+"([)]"
+=> false
+
+"]"
+=> false
+
+"(])"
+=> false

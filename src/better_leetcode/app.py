@@ -35,13 +35,16 @@ from textual.widgets import (
 )
 from textual.widgets.option_list import Option
 
-from . import ai, catalog
+from . import ai, auth, catalog, leetcode_api
 from .editor import CodeEditor
 from .leetcode_api import LeetCodeError
 from .problem import Problem, load_problem, local_problems, parse_testcases
 
 HARNESS = Path(__file__).with_name("harness.py")
 RUN_TIMEOUT = 10.0  # seconds for a full (non-debug) run
+JUDGE_TIMEOUT = 120.0  # seconds to wait for LeetCode's judge after submitting
+PROGRESS_SYNC = 300.0  # seconds between background syncs of your progress while browsing
+PROGRESS_MIN_GAP = 15.0  # don't re-fetch progress more often than this
 DIFFICULTY_COLORS = {"Easy": "#00b8a3", "Medium": "#ffc01e", "Hard": "#ff375f"}
 
 
@@ -53,6 +56,7 @@ class StartScreen(Screen):
         Binding("d", "daily", "Today's daily", show=True),
         Binding("r", "random", "Random match", show=True),
         Binding("ctrl+f", "focus_search", "Search", show=True),
+        Binding("ctrl+r", "reload_account", "Reload login", show=True),
     ]
 
     def __init__(self) -> None:
@@ -62,10 +66,17 @@ class StartScreen(Screen):
         self.index_age: float | None = None  # unix time of the cached index
         self.refreshing = False
         self._search_timer = None
+        # your leetcode.com progress: {slug: "ac" | "notac"}
+        self.username, self.progress = catalog.load_progress()
+        self.account_state = "cached" if self.username else "checking"  # checking/cached/live/out/error
+        self.account_error = ""
+        self._progress_fetched = 0.0  # monotonic time of the last fetch started
 
     def compose(self) -> ComposeResult:
         with Vertical(id="start"):
-            yield Static("[b]better leetcode[/b]  ·  practice with a Haiku tutor", id="logo")
+            with Horizontal(id="head"):
+                yield Static("[b]better leetcode[/b]  ·  practice with a Haiku tutor", id="logo")
+                yield Static("", id="account")
             with Horizontal(id="open-row"):
                 yield Input(placeholder="Problem number or slug (e.g. 1 or two-sum)", id="ref")
                 yield Button("Open", id="open", variant="primary")
@@ -87,6 +98,7 @@ class StartScreen(Screen):
                         yield Select([], prompt="+ topic", id="f-topic2")
                         yield Input(placeholder="Filter by title or number", id="f-text")
                         yield Checkbox("Premium", id="f-paid")
+                        yield Checkbox("Hide solved", id="f-unsolved")
                         yield Button("🎲 Random", id="random", variant="primary")
                     yield DataTable(id="browse", cursor_type="row", zebra_stripes=True)
         yield Footer()
@@ -99,15 +111,32 @@ class StartScreen(Screen):
         table.add_column("Difficulty", key="difficulty", width=10)
         table.add_column("Accept.", key="ac", width=7)
         table.add_column("Topics", key="topics")
+        self._update_account()
         self._load_index()
+        self.set_interval(PROGRESS_SYNC, self._sync_progress)
+
+    def _sync_progress(self, force: bool = False) -> None:
+        """Re-fetch your progress from leetcode.com, unless that just happened."""
+        if not force and time.monotonic() - self._progress_fetched < PROGRESS_MIN_GAP:
+            return
+        if self.app.screen is not self:
+            return  # the interval keeps ticking while a problem is open
+        self._progress_fetched = time.monotonic()
+        self._load_progress()
 
     def on_screen_resume(self) -> None:
         recent = self.query_one("#recent", OptionList)
         recent.clear_options()
         for name, slug in local_problems():
             recent.add_option(Option(name, id=slug))
+        # a submission may have just updated the cache: show that right away, then sync with LeetCode
+        username, progress = catalog.load_progress()
+        if username:
+            self.username, self.progress = username, progress
+            self._update_account()
         if self.questions:
             self._apply_filters()  # refresh the ✓ marks
+        self._sync_progress()
 
     # ------------------------------------------------------------------ question index
 
@@ -160,6 +189,53 @@ class StartScreen(Screen):
             text += f" · updated {_ago(self.index_age)}"
         status.update(f"[dim]{text}[/dim]")
 
+    # ------------------------------------------------------------------ your account
+
+    @work(thread=True, exclusive=True, group="progress")
+    def _load_progress(self, reload_login: bool = False) -> None:
+        """Read the browser login and fetch which problems you've solved on leetcode.com."""
+        if reload_login:
+            auth.get_session(reload=True)
+        try:
+            username, progress = catalog.refresh_progress()
+        except leetcode_api.NotSignedInError as exc:
+            catalog.forget_progress()
+            self.app.call_from_thread(self._set_progress, None, {}, "out", str(exc))
+        except LeetCodeError as exc:
+            # offline or LeetCode hiccup: keep showing the cached progress
+            self.app.call_from_thread(self._set_progress, self.username, self.progress, "error", str(exc))
+        else:
+            self.app.call_from_thread(self._set_progress, username, progress, "live", "")
+
+    def _set_progress(self, username: str | None, progress: dict[str, str], state: str, error: str) -> None:
+        self.username, self.progress = username, progress
+        self.account_state, self.account_error = state, error
+        self._update_account()
+        if self.questions:
+            self._apply_filters()
+
+    def _update_account(self) -> None:
+        label = self.query_one("#account", Static)
+        solved = sum(1 for v in self.progress.values() if v == catalog.SOLVED)
+        session = auth.peek()
+        source = f" via {session.browser}" if session else ""
+        if self.account_state == "checking":
+            label.update("[dim i]checking LeetCode login…[/]")
+        elif self.account_state == "out":
+            label.update("[yellow]not logged in[/] [dim]· log in at leetcode.com in your browser, then Ctrl+R[/]")
+        else:
+            text = f"👤 [b]{escape(self.username or '?')}[/b] [dim]· {solved} solved{source}[/]"
+            if self.account_state == "error":
+                text += " [yellow](offline - cached)[/]"
+            label.update(text)
+        label.tooltip = self.account_error or None
+
+    def action_reload_account(self) -> None:
+        self._progress_fetched = time.monotonic()
+        self.account_state = "checking"
+        self._update_account()
+        self._load_progress(reload_login=True)
+
     # ------------------------------------------------------------------ filtering
 
     def _filters(self) -> dict:
@@ -173,11 +249,25 @@ class StartScreen(Screen):
             "tags": tags,
             "text": self.query_one("#f-text", Input).value,
             "include_paid": self.query_one("#f-paid", Checkbox).value,
+            "exclude": self._solved() if self.query_one("#f-unsolved", Checkbox).value else frozenset(),
         }
+
+    def _solved(self) -> set[str]:
+        return {slug for slug, st in self.progress.items() if st == catalog.SOLVED}
+
+    def _mark(self, slug: str, local: set[str]) -> Text | str:
+        status = self.progress.get(slug)
+        if status == catalog.SOLVED:
+            return Text("✓", style="bold green")
+        if status == catalog.ATTEMPTED:
+            return Text("~", style="yellow")
+        if slug in local:
+            return Text("•", style="dim")
+        return ""
 
     def _apply_filters(self) -> None:
         self.matches = catalog.search(self.questions, **self._filters())
-        done = {slug for _, slug in local_problems()}
+        local = {slug for _, slug in local_problems()}
         table = self.query_one("#browse", DataTable)
         table.clear()
         for q in self.matches:
@@ -185,7 +275,7 @@ class StartScreen(Screen):
             if q.paid_only:
                 title = Text(title + " 🔒", style="dim")
             table.add_row(
-                Text("✓", style="green") if q.slug in done else "",
+                self._mark(q.slug, local),
                 q.id,
                 title,
                 Text(q.difficulty, style=DIFFICULTY_COLORS.get(q.difficulty, "")),
@@ -197,6 +287,7 @@ class StartScreen(Screen):
 
     @on(Select.Changed)
     @on(Checkbox.Changed, "#f-paid")
+    @on(Checkbox.Changed, "#f-unsolved")
     def _filters_changed(self) -> None:
         if self.questions:
             self._apply_filters()
@@ -224,7 +315,7 @@ class StartScreen(Screen):
         if not self.questions:
             self.notify("The problem list isn't loaded yet", severity="warning")
             return
-        done = {slug for _, slug in local_problems()}
+        done = {slug for _, slug in local_problems()} | self._solved()
         q = catalog.pick_random(self.matches, exclude=done)
         if q is None:
             self.notify("No problems match these filters", severity="warning")
@@ -281,6 +372,7 @@ class SessionScreen(Screen):
         Binding("f10", "step('out')", "Out", priority=True),
         Binding("f9", "toggle_breakpoint", "Breakpt", priority=True),
         Binding("f12", "stop", "Stop", priority=True),
+        Binding("f11", "submit", "Submit", priority=True),
         Binding("ctrl+s", "save", "Save", show=False, priority=True),
         Binding("ctrl+b", "copy_solution", "Copy code", priority=True),
         Binding("ctrl+o", "problems", "Problems", priority=True),
@@ -300,6 +392,7 @@ class SessionScreen(Screen):
         self._saved_mtime = 0.0
         self._stdout_buf = ""
         self._result_count = self._pass_count = 0
+        self.submitting = False
 
     # ------------------------------------------------------------------ layout
 
@@ -317,6 +410,7 @@ class SessionScreen(Screen):
             yield Button("↑ Out F10", action="screen.step('out')", compact=True, classes="dbg")
             yield Button("■ Stop F12", action="screen.stop", compact=True, variant="error", classes="dbg")
             yield Button("● Bp F9", action="screen.toggle_breakpoint", compact=True)
+            yield Button("⬆ Submit F11", action="screen.submit", compact=True, variant="primary", id="btn-submit")
         with Horizontal(id="main"):
             with TabbedContent(id="left"):
                 with TabPane("Problem", id="tab-problem"):
@@ -713,10 +807,124 @@ class SessionScreen(Screen):
         if ok:
             msg.append(
                 "  · only your local test cases ran; LeetCode's hidden tests may still catch edge "
-                "cases (empty input, duplicates, limits) - add some in the Testcases tab.",
+                "cases (empty input, duplicates, limits). Press F11 to submit to LeetCode.",
                 style="dim",
             )
         self.results.write(msg)
+
+    # ------------------------------------------------------------------ submitting to LeetCode
+
+    def action_submit(self) -> None:
+        if self.submitting:
+            self.notify("Still waiting for LeetCode's verdict…")
+            return
+        self.action_save(quiet=True)
+        self.submitting = True
+        self.query_one("#btn-submit", Button).label = "⏳ Judging…"
+        self.query_one("#bottom", TabbedContent).active = "tab-results"
+        self.results.clear()
+        self.editor.set_error_line(None)
+        self.results.write(f"[dim]Submitting {escape(self.problem.title)} to leetcode.com…[/dim]")
+        self._submit(self.editor.text)
+
+    @work(thread=True, exclusive=True, group="submit")
+    def _submit(self, code: str) -> None:
+        call = self.app.call_from_thread
+        try:
+            question_id = self._question_id()
+            submission_id = leetcode_api.submit(self.problem.slug, question_id, code)
+            call(self.results.write, "[dim]Submitted - waiting for the judge…[/dim]")
+            deadline = time.monotonic() + JUDGE_TIMEOUT
+            while True:
+                time.sleep(1.0)
+                verdict = leetcode_api.check_submission(submission_id, self.problem.slug)
+                if verdict.get("state") == "SUCCESS":
+                    break
+                if time.monotonic() > deadline:
+                    raise LeetCodeError(
+                        f"No verdict after {JUDGE_TIMEOUT:.0f}s - check your submissions on leetcode.com")
+        except LeetCodeError as exc:
+            call(self.results.write, Panel(Text(str(exc), style="red"), title="Submit failed", border_style="red"))
+        else:
+            call(self._show_verdict, verdict)
+        finally:
+            call(self._submit_done)
+
+    def _question_id(self) -> str:
+        """LeetCode's internal question id (not the number shown on the site), needed to submit.
+        Problems saved before this was cached in problem.json get it fetched once."""
+        qid = self.problem.raw.get("questionId")
+        if not qid:
+            qid = leetcode_api.fetch_question(self.problem.slug)["questionId"]
+            self.problem.raw["questionId"] = qid
+            (self.problem.dir / "problem.json").write_text(json.dumps(self.problem.raw, indent=2))
+        return qid
+
+    def _submit_done(self) -> None:
+        self.submitting = False
+        self.query_one("#btn-submit", Button).label = "⬆ Submit F11"
+
+    def _show_verdict(self, v: dict) -> None:
+        status = v.get("status_msg") or "Unknown result"
+        accepted = status == "Accepted"
+        catalog.record_submission(self.problem.slug, accepted)
+        body = Text()
+        correct, total = v.get("total_correct"), v.get("total_testcases")
+        if correct is not None and total:
+            body.append(f"{correct} / {total} test cases passed\n", style="bold")
+        if accepted:
+            for label, value, pct in (
+                ("Runtime", v.get("status_runtime"), v.get("runtime_percentile")),
+                ("Memory ", v.get("status_memory"), v.get("memory_percentile")),
+            ):
+                body.append(f"{label}  ", style="dim").append(str(value or "?"))
+                if isinstance(pct, (int, float)):
+                    body.append(f"  · beats {pct:.1f}%", style="cyan")
+                body.append("\n")
+        error = v.get("full_compile_error") or v.get("compile_error") \
+            or v.get("full_runtime_error") or v.get("runtime_error")
+        if error:
+            body.append(str(error).rstrip() + "\n", style="red")
+        last_input = _joined(v.get("last_testcase") or v.get("input"))
+        if last_input and not accepted:
+            body.append("Input\n", style="bold").append(last_input + "\n")
+            output, expected = _joined(v.get("code_output")), _joined(v.get("expected_output"))
+            if output:
+                body.append("Output   ", style="bold").append(output + "\n")
+            if expected:
+                body.append("Expected ", style="bold").append(expected + "\n")
+        stdout = _joined(v.get("std_output") or v.get("std_output_list"))
+        if stdout and not accepted:
+            body.append("stdout\n", style="bold dim").append(stdout + "\n", style="dim")
+        if last_input and not accepted:
+            expected = _joined(v.get("expected_output"))
+            if self._add_testcase(last_input, expected or None):
+                body.append("\nAdded this case to the Testcases tab - debug it with F6.", style="dim italic")
+        icon, color = ("✔", "green") if accepted else ("✘", "red")
+        self.results.write(Panel(body, title=f"{icon} {status} on LeetCode", title_align="left", border_style=color))
+        if accepted:
+            self.notify(f"Accepted! {self.problem.title} is solved.", timeout=6)
+
+    def _add_testcase(self, inputs: str, expected: str | None) -> bool:
+        """Append a failing LeetCode case to testcases.txt unless it's already there."""
+        area = self.query_one("#testcases", TextArea)
+        cases = parse_testcases(area.text)
+        lines = [ln.strip() for ln in inputs.split("\n") if ln.strip()]
+        if any(c.inputs == lines for c in cases):
+            return False
+        block = "\n".join(lines + ([f"=> {expected}"] if expected is not None else []))
+        area.load_text(area.text.rstrip("\n") + "\n\n" + block + "\n")
+        self.action_save(quiet=True)
+        return True
+
+
+def _joined(value) -> str:
+    """LeetCode sends some judge fields as a string and some as a list of lines."""
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return "\n".join(str(x) for x in value).strip()
+    return str(value).strip()
 
 
 # =========================================================================== app

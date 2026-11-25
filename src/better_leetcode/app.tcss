@@ -1,6 +1,8 @@
 /* ---------- start screen ---------- */
 #start { padding: 1 4; }
-#logo { padding: 1 0; color: $accent; }
+#head { height: 3; }
+#logo { width: 1fr; padding: 1 0; color: $accent; }
+#account { width: auto; padding: 1 0; }
 #open-row { height: auto; margin-bottom: 1; }
 #open-row Input { width: 1fr; }
 #open-row Button { margin-left: 1; }
