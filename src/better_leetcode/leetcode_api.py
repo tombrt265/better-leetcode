@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 
 GRAPHQL_URL = "https://leetcode.com/graphql"
@@ -42,6 +43,19 @@ query search($filters: QuestionListFilterInput) {
   }
 }
 """
+
+_LIST_QUERY = """
+query list($skip: Int!, $limit: Int!) {
+  questionList(categorySlug: "", limit: $limit, skip: $skip, filters: {}) {
+    totalNum
+    data {
+      questionFrontendId title titleSlug difficulty isPaidOnly acRate
+      topicTags { name slug }
+    }
+  }
+}
+"""
+_LIST_PAGE = 100  # the API caps a page at 100 questions
 
 
 class LeetCodeError(Exception):
@@ -82,3 +96,18 @@ def fetch_question(slug: str) -> dict:
     if not q.get("content"):
         raise LeetCodeError(f"Problem '{slug}' is premium-only; its statement isn't public")
     return q
+
+
+def fetch_question_list() -> list[dict]:
+    """Every question's number, title, slug, difficulty, premium flag, acceptance and tags."""
+    def page(skip: int) -> dict:
+        return _post(_LIST_QUERY, {"skip": skip, "limit": _LIST_PAGE})["questionList"]
+
+    first = page(0)
+    total = first["totalNum"]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        rest = list(pool.map(page, range(_LIST_PAGE, total, _LIST_PAGE)))
+    questions: list[dict] = []
+    for chunk in [first, *rest]:
+        questions.extend(chunk["data"])
+    return questions

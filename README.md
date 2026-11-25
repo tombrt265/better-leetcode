@@ -4,7 +4,7 @@ A terminal IDE for LeetCode practice, with Claude Haiku 5.5 as a tutor.
 
 ```bash
 cp .env.example .env       # then put your ANTHROPIC_API_KEY in .env (needed for the Haiku features)
-uv run leetcode            # start screen: open by number/slug, today's daily, recent problems
+uv run leetcode            # start screen: open by number/slug, today's daily, recent problems, browse
 uv run leetcode daily      # today's daily problem
 uv run leetcode 146        # by number
 uv run leetcode two-sum    # by slug
@@ -13,6 +13,16 @@ uv run leetcode two-sum    # by slug
 Problems are saved in `./problems/<id>-<slug>/` (or `$LEETCODE_WORKSPACE`):
 `solution.py` (your code, pasted into LeetCode as is), `testcases.txt`, cached `hints.md` / `explanation.md`.
 You can also edit `solution.py` in another editor; the app reloads it.
+
+## Browsing problems
+
+The start screen lists every LeetCode problem. You can filter it by difficulty, by one or two
+topics (a problem has to match both), and by title or number. Premium problems are hidden
+unless you tick *Premium*. Press Enter on a row to open it, or press **r** / 🎲 Random to open a
+random match you haven't started yet. ✓ marks problems you already have locally.
+
+The full list is downloaded once and cached in `<workspace>/.question-index.json`, so filtering
+works instantly and offline. It refreshes in the background when the cache is more than a day old.
 
 ## Keys (all also available as buttons)
 

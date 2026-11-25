@@ -19,6 +19,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import (
     Button,
+    Checkbox,
     DataTable,
     Footer,
     Input,
@@ -26,6 +27,7 @@ from textual.widgets import (
     Markdown,
     OptionList,
     RichLog,
+    Select,
     Static,
     TabbedContent,
     TabPane,
@@ -33,7 +35,7 @@ from textual.widgets import (
 )
 from textual.widgets.option_list import Option
 
-from . import ai
+from . import ai, catalog
 from .editor import CodeEditor
 from .leetcode_api import LeetCodeError
 from .problem import Problem, load_problem, local_problems, parse_testcases
@@ -47,7 +49,19 @@ DIFFICULTY_COLORS = {"Easy": "#00b8a3", "Medium": "#ffc01e", "Hard": "#ff375f"}
 
 
 class StartScreen(Screen):
-    BINDINGS = [Binding("d", "daily", "Today's daily", show=True)]
+    BINDINGS = [
+        Binding("d", "daily", "Today's daily", show=True),
+        Binding("r", "random", "Random match", show=True),
+        Binding("ctrl+f", "focus_search", "Search", show=True),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.questions: list[catalog.QuestionInfo] = []
+        self.matches: list[catalog.QuestionInfo] = []
+        self.index_age: float | None = None  # unix time of the cached index
+        self.refreshing = False
+        self._search_timer = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="start"):
@@ -56,15 +70,168 @@ class StartScreen(Screen):
                 yield Input(placeholder="Problem number or slug (e.g. 1 or two-sum)", id="ref")
                 yield Button("Open", id="open", variant="primary")
                 yield Button("Today's daily", id="daily", variant="success")
-            yield Label("Recent problems")
-            yield OptionList(id="recent")
+            with Horizontal(id="lists"):
+                with Vertical(id="recent-col"):
+                    yield Label("Recent problems")
+                    yield OptionList(id="recent")
+                with Vertical(id="browse-col"):
+                    with Horizontal(id="browse-head"):
+                        yield Label("Browse problems", id="browse-title")
+                        yield Static("", id="browse-status")
+                    with Horizontal(id="filters"):
+                        yield Select(
+                            [(Text(d, style=DIFFICULTY_COLORS[d]), d) for d in catalog.DIFFICULTIES],
+                            prompt="Any difficulty", id="f-difficulty",
+                        )
+                        yield Select([], prompt="Any topic", id="f-topic")
+                        yield Select([], prompt="+ topic", id="f-topic2")
+                        yield Input(placeholder="Filter by title or number", id="f-text")
+                        yield Checkbox("Premium", id="f-paid")
+                        yield Button("🎲 Random", id="random", variant="primary")
+                    yield DataTable(id="browse", cursor_type="row", zebra_stripes=True)
         yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one("#browse", DataTable)
+        table.add_column("", key="done", width=1)
+        table.add_column("#", key="id", width=5)
+        table.add_column("Title", key="title", width=44)
+        table.add_column("Difficulty", key="difficulty", width=10)
+        table.add_column("Accept.", key="ac", width=7)
+        table.add_column("Topics", key="topics")
+        self._load_index()
 
     def on_screen_resume(self) -> None:
         recent = self.query_one("#recent", OptionList)
         recent.clear_options()
         for name, slug in local_problems():
             recent.add_option(Option(name, id=slug))
+        if self.questions:
+            self._apply_filters()  # refresh the ✓ marks
+
+    # ------------------------------------------------------------------ question index
+
+    @work(thread=True, exclusive=True, group="index")
+    def _load_index(self, force: bool = False) -> None:
+        """Show the cached index right away, then refresh it from leetcode.com if it's old."""
+        cached = catalog.load_cached()
+        if cached:
+            self.app.call_from_thread(self._set_index, cached)
+        if cached and not force and not catalog.is_stale():
+            return
+        self.app.call_from_thread(self._set_refreshing, True)
+        try:
+            fresh = catalog.refresh()
+        except LeetCodeError as exc:
+            if not cached:
+                self.app.call_from_thread(
+                    self.notify, f"Couldn't download the problem list: {exc}", severity="error", timeout=8)
+            fresh = None
+        finally:
+            self.app.call_from_thread(self._set_refreshing, False)
+        if fresh:
+            self.app.call_from_thread(self._set_index, fresh)
+
+    def _set_refreshing(self, on: bool) -> None:
+        self.refreshing = on
+        self._update_status()
+
+    def _set_index(self, questions: list[catalog.QuestionInfo]) -> None:
+        self.questions = questions
+        self.index_age = catalog.cache_time()
+        options = [(t, t) for t in catalog.all_tags(questions)]
+        for sel_id in ("#f-topic", "#f-topic2"):
+            sel = self.query_one(sel_id, Select)
+            keep = sel.value
+            sel.set_options(options)
+            if keep != Select.NULL and (keep, keep) in options:
+                sel.value = keep
+        self._apply_filters()
+
+    def _update_status(self) -> None:
+        status = self.query_one("#browse-status", Static)
+        if not self.questions:
+            status.update("[i]Downloading the problem list…[/i]" if self.refreshing else "[red]No problem list[/red]")
+            return
+        text = f"{len(self.matches):,} of {len(self.questions):,}"
+        if self.refreshing:
+            text += " · [i]updating…[/i]"
+        elif self.index_age:
+            text += f" · updated {_ago(self.index_age)}"
+        status.update(f"[dim]{text}[/dim]")
+
+    # ------------------------------------------------------------------ filtering
+
+    def _filters(self) -> dict:
+        def val(sel_id: str) -> str | None:
+            v = self.query_one(sel_id, Select).value
+            return None if v == Select.NULL else v
+
+        tags = tuple(t for t in (val("#f-topic"), val("#f-topic2")) if t)
+        return {
+            "difficulty": val("#f-difficulty"),
+            "tags": tags,
+            "text": self.query_one("#f-text", Input).value,
+            "include_paid": self.query_one("#f-paid", Checkbox).value,
+        }
+
+    def _apply_filters(self) -> None:
+        self.matches = catalog.search(self.questions, **self._filters())
+        done = {slug for _, slug in local_problems()}
+        table = self.query_one("#browse", DataTable)
+        table.clear()
+        for q in self.matches:
+            title = _clip(q.title, 44)
+            if q.paid_only:
+                title = Text(title + " 🔒", style="dim")
+            table.add_row(
+                Text("✓", style="green") if q.slug in done else "",
+                q.id,
+                title,
+                Text(q.difficulty, style=DIFFICULTY_COLORS.get(q.difficulty, "")),
+                f"{q.ac_rate:.0f}%",
+                Text(_clip(", ".join(q.tags), 50), style="dim"),
+                key=q.slug,
+            )
+        self._update_status()
+
+    @on(Select.Changed)
+    @on(Checkbox.Changed, "#f-paid")
+    def _filters_changed(self) -> None:
+        if self.questions:
+            self._apply_filters()
+
+    @on(Input.Changed, "#f-text")
+    def _text_changed(self) -> None:
+        # debounce: re-filtering ~4k rows on every keystroke feels sluggish
+        if self._search_timer:
+            self._search_timer.stop()
+        self._search_timer = self.set_timer(0.2, self._filters_changed)
+
+    @on(Input.Submitted, "#f-text")
+    def _text_submitted(self) -> None:
+        self.query_one("#browse", DataTable).focus()
+
+    def action_focus_search(self) -> None:
+        self.query_one("#f-text", Input).focus()
+
+    @on(DataTable.RowSelected, "#browse")
+    def _browse_selected(self, event: DataTable.RowSelected) -> None:
+        self.app.open_problem(event.row_key.value)
+
+    @on(Button.Pressed, "#random")
+    def action_random(self) -> None:
+        if not self.questions:
+            self.notify("The problem list isn't loaded yet", severity="warning")
+            return
+        done = {slug for _, slug in local_problems()}
+        q = catalog.pick_random(self.matches, exclude=done)
+        if q is None:
+            self.notify("No problems match these filters", severity="warning")
+        else:
+            self.app.open_problem(q.slug)
+
+    # ------------------------------------------------------------------ opening
 
     @on(Input.Submitted, "#ref")
     @on(Button.Pressed, "#open")
@@ -80,6 +247,21 @@ class StartScreen(Screen):
     @on(OptionList.OptionSelected, "#recent")
     def _recent(self, event: OptionList.OptionSelected) -> None:
         self.app.open_problem(event.option.id)
+
+
+def _clip(text: str, width: int) -> str:
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def _ago(ts: float) -> str:
+    secs = max(0, time.time() - ts)
+    if secs < 90:
+        return "just now"
+    if secs < 5400:
+        return f"{secs / 60:.0f} min ago"
+    if secs < 2 * 86400:
+        return f"{secs / 3600:.0f} h ago"
+    return f"{secs / 86400:.0f} days ago"
 
 
 # =========================================================================== session screen
