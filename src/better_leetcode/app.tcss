@@ -1,0 +1,27 @@
+/* ---------- start screen ---------- */
+#start { padding: 1 4; }
+#logo { padding: 1 0; color: $accent; }
+#open-row { height: auto; margin-bottom: 1; }
+#open-row Input { width: 1fr; }
+#open-row Button { margin-left: 1; }
+#recent { height: 1fr; }
+
+/* ---------- session screen ---------- */
+#toolbar { height: 1; background: $panel; }
+#toolbar #title { width: 1fr; padding: 0 1; }
+#toolbar Button { margin: 0 0 0 1; min-width: 8; }
+
+#main { height: 1fr; }
+#left { width: 42%; border-right: vkey $panel-lighten-2; }
+#left TabPane { padding: 0 1; }
+#ask-input { dock: bottom; }
+
+#right { width: 1fr; }
+#editor { height: 2fr; border: none; }
+#bottom { height: 1fr; min-height: 12; border-top: hkey $panel-lighten-2; }
+#bottom TabPane { padding: 0; }
+#vars { width: 3fr; }
+#dbg-side { width: 2fr; border-left: vkey $panel-lighten-2; }
+#dbg-status { height: auto; padding: 0 1; }
+#dbg-out { height: 1fr; }
+#testcases { height: 1fr; }
